@@ -39,82 +39,149 @@ def rank_database(database_path: str | Path) -> tuple[list[dict[str, Any]], dict
                ORDER BY CASE WHEN g.match_date IS NULL THEN 1 ELSE 0 END,
                         g.match_date, g.parsedlog, p.team_number, p.player_name"""
         ).fetchall()
+        recent_player_rows = connection.execute(
+            """SELECT p.player_id, g.url
+               FROM games AS g
+               JOIN players AS p ON p.parsedlog = g.parsedlog
+               WHERE p.player_id IS NOT NULL AND p.player_id != ''
+               ORDER BY CASE WHEN g.match_date IS NULL THEN 1 ELSE 0 END,
+                        g.match_date DESC, g.parsedlog DESC"""
+        ).fetchall()
 
-    ratings: dict[str, float] = defaultdict(lambda: INITIAL_ELO)
-    display_ids: dict[str, str | None] = {}
-    name_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    games_played: dict[str, int] = defaultdict(int)
-    stats = {"games_total": 0, "games_rated": 0, "games_skipped": 0}
+    # Group the row-oriented database result into games.
+    games: list[dict[str, Any]] = []
+    current_game: dict[str, Any] | None = None
+    for parsedlog, match_date, score_one, score_two, team_number, name, player_id in rows:
+        if current_game is None or parsedlog != current_game["parsedlog"]:
+            if current_game is not None:
+                games.append(current_game)
+            current_game = {
+                "parsedlog": parsedlog,
+                "match_date": match_date,
+                "scores": (score_one, score_two),
+                "teams": {1: [], 2: []},
+            }
+        if team_number in (1, 2) and name:
+            identity = _player_key(player_id or None, name)
+            current_game["teams"][team_number].append((identity, name, player_id or None))
+    if current_game is not None:
+        games.append(current_game)
 
-    current_id: str | None = None
-    current_scores: tuple[int, int] | None = None
-    teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
-
-    def apply_current_game() -> None:
-        if current_id is None or current_scores is None:
-            return
-        stats["games_total"] += 1
-
-        # Count unique identities, so duplicate display rows cannot inflate a roster.
-        team_players: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
+    # Select 4v4 matches and collect account usage/name history for alias detection.
+    candidates: list[dict[str, Any]] = []
+    id_games: dict[str, int] = defaultdict(int)
+    id_name_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for game in games:
+        teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
         for team_number in (1, 2):
             seen: set[str] = set()
-            for player in teams[team_number]:
-                key = player[0]
+            for player in game["teams"][team_number]:
+                if player[0] not in seen:
+                    seen.add(player[0])
+                    teams[team_number].append(player)
+        if any(len(teams[number]) != PLAYERS_PER_TEAM for number in (1, 2)):
+            continue
+        game["teams"] = teams
+        candidates.append(game)
+        for team_number in (1, 2):
+            for identity, name, _player_id in teams[team_number]:
+                if identity.startswith("id:"):
+                    id_games[identity] += 1
+                    id_name_counts[identity][name] += 1
+
+    # Only merge accounts with at least ten 4v4 appearances and matching most
+    # common names. A deterministic display-name tie break is used.
+    ids_by_common_name: dict[str, list[str]] = defaultdict(list)
+    for identity, appearances in id_games.items():
+        if appearances < 10:
+            continue
+        common_name = min(
+            id_name_counts[identity],
+            key=lambda name: (-id_name_counts[identity][name], name.casefold(), name),
+        )
+        ids_by_common_name[" ".join(common_name.casefold().split())].append(identity)
+
+    canonical_ids: dict[str, str] = {}
+    for common_name, identities in ids_by_common_name.items():
+        if len(identities) > 1:
+            canonical = f"merged:{common_name}"
+            canonical_ids.update({identity: canonical for identity in identities})
+
+    def canonicalize(identity: str) -> str:
+        return canonical_ids.get(identity, identity)
+
+    ratings: dict[str, float] = defaultdict(lambda: INITIAL_ELO)
+    name_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    games_played: dict[str, int] = defaultdict(int)
+    stats = {"games_total": len(games), "games_rated": 0, "games_skipped": 0}
+
+    for game in candidates:
+        teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
+        for team_number in (1, 2):
+            seen: set[str] = set()
+            for identity, name, player_id in game["teams"][team_number]:
+                key = canonicalize(identity)
                 if key not in seen:
                     seen.add(key)
-                    team_players[team_number].append(player)
-
-        if any(len(team_players[number]) != PLAYERS_PER_TEAM for number in (1, 2)):
+                    teams[team_number].append((key, name, player_id))
+        team_one_ids = {player[0] for player in teams[1]}
+        team_two_ids = {player[0] for player in teams[2]}
+        if (
+            any(len(teams[number]) != PLAYERS_PER_TEAM for number in (1, 2))
+            or team_one_ids.intersection(team_two_ids)
+        ):
             stats["games_skipped"] += 1
-            return
+            continue
 
-        one, two = team_players[1], team_players[2]
-        for key, name, player_id in one + two:
-            display_ids[key] = player_id
-            name_counts[key][name] += 1
-            games_played[key] += 1
+        one, two = teams[1], teams[2]
+        for team in (one, two):
+            for key, name, _player_id in team:
+                name_counts[key][name] += 1
+                games_played[key] += 1
 
         rating_one = sum(ratings[player[0]] for player in one) / PLAYERS_PER_TEAM
         rating_two = sum(ratings[player[0]] for player in two) / PLAYERS_PER_TEAM
         expected_one = 1.0 / (1.0 + 10.0 ** ((rating_two - rating_one) / 400.0))
-        score_one, score_two = current_scores
+        score_one, score_two = game["scores"]
         actual_one = 1.0 if score_one > score_two else 0.0 if score_one < score_two else 0.5
         adjustment = K_FACTOR * (actual_one - expected_one)
-
         for key, _, _ in one:
             ratings[key] += adjustment
         for key, _, _ in two:
             ratings[key] -= adjustment
         stats["games_rated"] += 1
 
-    for parsedlog, _match_date, score_one, score_two, team_number, name, player_id in rows:
-        if parsedlog != current_id:
-            apply_current_game()
-            current_id = parsedlog
-            current_scores = (score_one, score_two)
-            teams = {1: [], 2: []}
+    stats["games_skipped"] += len(games) - len(candidates)
 
-        if team_number in (1, 2) and name:
-            normalized_id = player_id if player_id else None
-            key = _player_key(normalized_id, name)
-            teams[team_number].append((key, name, normalized_id))
-    apply_current_game()
+    # Resolve current account IDs/stat links across all games, not only rated 4v4s.
+    latest_id_and_page: dict[str, tuple[str, str]] = {}
+    for player_id, game_url in recent_player_rows:
+        if not game_url:
+            continue
+        canonical = canonicalize(f"id:{player_id}")
+        if canonical not in latest_id_and_page:
+            latest_id_and_page[canonical] = (
+                player_id,
+                f"{game_url.rstrip('/')}/{player_id}",
+            )
 
-    ranking = [
-        {
+    ranking = []
+    for key, rating in ratings.items():
+        if key not in name_counts:
+            continue
+        common_name = min(
+            name_counts[key],
+            key=lambda name: (-name_counts[key][name], name.casefold(), name),
+        )
+        latest = latest_id_and_page.get(key)
+        ranking.append({
             "rank": 0,
-            "player_id": display_ids.get(key),
-            "player_name": min(
-                name_counts[key],
-                key=lambda name: (-name_counts[key][name], name.casefold(), name),
-            ),
+            "player_id": latest[0] if latest else None,
+            "example_stat_page": latest[1] if latest else None,
+            "player_name": common_name,
             "elo": rating,
             "games_played": games_played[key],
-        }
-        for key, rating in ratings.items()
-        if key in name_counts
-    ]
+        })
     ranking.sort(key=lambda player: (-player["elo"], player["player_name"].casefold()))
 
     previous_rating: float | None = None
@@ -147,21 +214,22 @@ def main() -> int:
 
     print(
         f"Games: {stats['games_rated']} rated, "
-        f"{stats['games_skipped']} skipped (not 4v4), "
+        f"{stats['games_skipped']} skipped (not 4v4 after de-duplication), "
         f"{stats['games_total']} total. Elo starts at {INITIAL_ELO:.0f}; K={K_FACTOR:.0f}."
     )
     if not ranking:
         print("No players found in eligible 4v4 games.")
         return 0
 
-    print("\nRank  Elo     Games  Player ID       Player")
-    print("----  ------  -----  --------------  ------")
+    print("\nRank  Elo     Games  Player ID       Player  Example stat page")
+    print("----  ------  -----  --------------  ------  -----------------")
     for player in ranking:
         player_id = player["player_id"] or "(no ID)"
         print(
             f"{player['rank']:>4}  {player['elo']:>6.1f}  "
             f"{player['games_played']:>5}  "
-            f"{player_id:<14}  {player['player_name']}"
+            f"{player_id:<14}  {player['player_name']}  "
+            f"{player['example_stat_page'] or '(unavailable)'}"
         )
     return 0
 
