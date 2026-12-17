@@ -13,8 +13,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-The workspace uses the Python standard library for HTTP, JSON, SQLite, and
-tests; no runtime dependencies are required.
+The scraper and database tools use Python's standard library. The optional
+TrueSkill ranking mode uses the `trueskill` package, installed by `pip install
+-e .`.
 
 ## Working with game data
 
@@ -66,6 +67,16 @@ To rank players using only 4v4 games, run:
 python -m tfc_player_rankings.player_ranker
 ```
 
+Select TrueSkill instead of the default Elo algorithm with:
+
+```sh
+python -m tfc_player_rankings.player_ranker --rating-system trueskill
+```
+
+TrueSkill tracks both a skill mean and uncertainty; the table ranks players by
+the conservative estimate `mu - 3*sigma`. Install or refresh the project with
+`python -m pip install -e .` to install the TrueSkill dependency.
+
 By default, the ranker merges IDs when both have used any same normalized name
 at least seven times in eligible 4v4 games. These matches are merged
 transitively through shared names. To disable name-based ID merging:
@@ -74,7 +85,7 @@ transitively through shared names. To disable name-based ID merging:
 python -m tfc_player_rankings.player_ranker --deduplicate false
 ```
 
-To emphasize recent results, seed Elo from the complete history and then
+To emphasize recent results, seed ratings from the complete history and then
 re-apply the latest 50 eligible 4v4 matches from oldest to newest:
 
 ```sh
@@ -91,19 +102,21 @@ Head-to-head reports are configured in `player_ranker.py` by adding Player ID
 pairs to `VERSUS_PLAYER_ID_PAIRS`, for example
 `[("p123", "p456"), ("p789", "p012")]`. Each report lists up to the 20 most
 recent eligible 4v4 matches where the IDs were on opposing teams, with full
-rosters, each player's pre-game and post-game Elo, each team's Elo total, and a
-link to the match page. They also show each player's win/draw/loss percentages
+rosters, each player's pre-game and post-game rating, each team's rating total,
+and a link to the match page. They also show each player's win/draw/loss percentages
 across all opposing-team matches in the active pass. Titles show each player's
 common name and ID; teams are marked `[WIN]`, `[LOSE]`, or `[DRAW]`.
-When `--last-games` is used, reports come from the replay pass and show Elo
+When `--last-games` is used, reports come from the replay pass and show ratings
 immediately before and after that replayed match.
 
-The tool reads `hampalyzer.sqlite3` without changing it. It processes games
-oldest first, starts every player at 1500 Elo, calculates each team's rating
-as the average of its four players, and applies a standard Elo expected-score
-update with K=40 after each result. All four players on a team receive the same
-rating adjustment. Games without exactly four distinct players on each side
-are skipped. The output includes each player's number of rated games and their
+The tool reads `hampalyzer.sqlite3` without changing it. In the default Elo
+mode, it processes games oldest first, starts every player at 1500 Elo,
+calculates each team's rating as the average of its four players, and applies a
+standard Elo expected-score update with K=40 after each result. All four
+players on a team receive the same rating adjustment. TrueSkill mode instead
+updates individual skill means and uncertainties from the team result. Games
+without exactly four distinct players on each side are skipped. The output
+includes each player's number of rated games and their
 most frequently used in-game name (alphabetical order breaks frequency ties),
 and lists all associated Player IDs. The main ranking table omits stat-page
 links by default; add `--show-stat-pages` to include them. Before rating, account

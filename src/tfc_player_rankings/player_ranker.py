@@ -1,11 +1,11 @@
-"""Calculate and print team-based Elo ratings from the local Hampalyzer DB.
+"""Calculate and print Elo or TrueSkill ratings from the local Hampalyzer DB.
 
-Only matches with exactly four distinct players on each team are rated. Each
-player starts at 1500 Elo. Team strength is the average of its four player
-ratings; a standard Elo expected score and K=32 update are applied after each
-match, with the same adjustment given to every player on a team. Matches are
-processed oldest first. An optional recent-games pass replays the newest
-eligible matches after first seeding ratings from the complete history.
+Only matches with exactly four distinct players on each team are rated. Elo is
+the default: each player starts at 1500, and each team is rated by its average
+player rating. TrueSkill uses team matches and ranks players by the conservative
+skill estimate mu - 3*sigma. Matches are processed oldest first. An optional
+recent-games pass replays the newest eligible matches after seeding ratings
+from the complete history.
 """
 
 from __future__ import annotations
@@ -50,6 +50,7 @@ def rank_database(
     database_path: str | Path,
     deduplicate_player_ids: bool = True,
     last_games: int | None = None,
+    rating_system: str = "elo",
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, int],
@@ -57,9 +58,20 @@ def rank_database(
     dict[tuple[str, str], tuple[tuple[str, str], tuple[str, str]]],
     dict[tuple[str, str], Counter[str]],
 ]:
-    """Read eligible games, apply Elo updates, and return sorted player rows."""
+    """Read eligible games, apply the selected rating updates, and sort players."""
     if last_games is not None and last_games < 1:
         raise ValueError("last_games must be a positive integer")
+    if rating_system not in {"elo", "trueskill"}:
+        raise ValueError("rating_system must be 'elo' or 'trueskill'")
+    rating_env = None
+    if rating_system == "trueskill":
+        try:
+            import trueskill
+        except ImportError as error:
+            raise ValueError(
+                "TrueSkill support is not installed; reinstall the project dependencies"
+            ) from error
+        rating_env = trueskill.TrueSkill(draw_probability=0.10)
 
     with sqlite3.connect(database_path) as connection:
         rows = connection.execute(
@@ -161,7 +173,19 @@ def rank_database(
     def canonicalize(identity: str) -> str:
         return canonical_ids.get(identity, identity)
 
-    ratings: dict[str, float] = defaultdict(lambda: INITIAL_ELO)
+    if rating_system == "elo":
+        ratings: dict[str, Any] = defaultdict(lambda: INITIAL_ELO)
+    else:
+        assert rating_env is not None
+        ratings = defaultdict(rating_env.create_rating)
+
+    def rating_value(key: str) -> float:
+        rating = ratings[key]
+        if rating_system == "elo":
+            return float(rating)
+        # TrueSkill uncertainty-aware conservative skill estimate.
+        return float(rating.mu - 3.0 * rating.sigma)
+
     name_counts: dict[str, Counter[str]] = defaultdict(Counter)
     games_played: dict[str, int] = defaultdict(int)
     recent_games_played: dict[str, int] = defaultdict(int)
@@ -223,42 +247,55 @@ def rank_database(
         second_id = _normalize_player_id(pair[1]) or pair[1]
         versus_labels[pair] = ((first_name, first_id), (second_name, second_id))
 
-    def apply_elo_update(
+    def apply_rating_update(
         one: list[tuple[str, str, str | None]],
         two: list[tuple[str, str, str | None]],
         scores: tuple[int, int],
         game: dict[str, Any],
         collect_versus_report: bool,
     ) -> None:
-        # Compare team averages so the rating remains on the same scale as an
-        # individual Elo rating, regardless of the fixed four-player roster.
-        rating_one = sum(ratings[player[0]] for player in one) / PLAYERS_PER_TEAM
-        rating_two = sum(ratings[player[0]] for player in two) / PLAYERS_PER_TEAM
-        before_one = {player[0]: ratings[player[0]] for player in one}
-        before_two = {player[0]: ratings[player[0]] for player in two}
-
-        # Elo converts the rating difference into Team 1's expected result:
-        #   1 / (1 + 10 ** ((Team 2 rating - Team 1 rating) / 400))
-        # Equal teams give 0.5. A 400-point advantage for Team 1 gives about
-        # 0.909 expected score (often read as 10-to-1 odds when draws are absent);
-        # a 400-point disadvantage gives about 0.091. The 400-point scale
-        # controls how quickly expected score changes with Elo.
-        expected_one = 1.0 / (1.0 + 10.0 ** ((rating_two - rating_one) / 400.0))
-
         score_one, score_two = scores
-        # Results are win=1, loss=0, draw=0.5. The size of the score margin
-        # does not affect the result value in this implementation.
-        actual_one = 1.0 if score_one > score_two else 0.0 if score_one < score_two else 0.5
+        before_one = {player[0]: rating_value(player[0]) for player in one}
+        before_two = {player[0]: rating_value(player[0]) for player in two}
 
-        # K controls the size of each update. Upsets cause a larger adjustment;
-        # an expected win causes a smaller one. Team 2 gets the equal/opposite
-        # change, and each teammate receives the same change so team-average
-        # Elo shifts by `adjustment` while teammates' rating gaps are preserved.
-        adjustment = K_FACTOR * (actual_one - expected_one)
-        for key, _, _ in one:
-            ratings[key] += adjustment
-        for key, _, _ in two:
-            ratings[key] -= adjustment
+        if rating_system == "elo":
+            # Compare team averages so the rating remains on the same scale as
+            # an individual Elo rating, regardless of the four-player roster.
+            rating_one = sum(ratings[player[0]] for player in one) / PLAYERS_PER_TEAM
+            rating_two = sum(ratings[player[0]] for player in two) / PLAYERS_PER_TEAM
+
+            # The expected score is 1 / (1 + 10 ** ((R2 - R1) / 400)).
+            # Equal teams give 0.5; 400 points of advantage gives about 0.909.
+            expected_one = 1.0 / (1.0 + 10.0 ** ((rating_two - rating_one) / 400.0))
+            actual_one = (
+                1.0 if score_one > score_two
+                else 0.0 if score_one < score_two
+                else 0.5
+            )
+            adjustment = K_FACTOR * (actual_one - expected_one)
+            for key, _, _ in one:
+                ratings[key] += adjustment
+            for key, _, _ in two:
+                ratings[key] -= adjustment
+        else:
+            assert rating_env is not None
+            if score_one > score_two:
+                ranks = [0, 1]
+            elif score_one < score_two:
+                ranks = [1, 0]
+            else:
+                ranks = [0, 0]
+            new_team_ratings = rating_env.rate(
+                [
+                    [ratings[player[0]] for player in one],
+                    [ratings[player[0]] for player in two],
+                ],
+                ranks=ranks,
+            )
+            for player, new_rating in zip(one, new_team_ratings[0]):
+                ratings[player[0]] = new_rating
+            for player, new_rating in zip(two, new_team_ratings[1]):
+                ratings[player[0]] = new_rating
 
         if not collect_versus_report:
             return
@@ -289,14 +326,14 @@ def rank_database(
                 "scores": scores,
                 "team1_before": before_one,
                 "team2_before": before_two,
-                "team1_after": {player[0]: ratings[player[0]] for player in one},
-                "team2_after": {player[0]: ratings[player[0]] for player in two},
+                "team1_after": {player[0]: rating_value(player[0]) for player in one},
+                "team2_after": {player[0]: rating_value(player[0]) for player in two},
                 "team1_players": one,
                 "team2_players": two,
-                "team1_elo_total_before": sum(before_one.values()),
-                "team2_elo_total_before": sum(before_two.values()),
-                "team1_elo_total_after": sum(ratings[player[0]] for player in one),
-                "team2_elo_total_after": sum(ratings[player[0]] for player in two),
+                "team1_rating_total_before": sum(before_one.values()),
+                "team2_rating_total_before": sum(before_two.values()),
+                "team1_rating_total_after": sum(rating_value(player[0]) for player in one),
+                "team2_rating_total_after": sum(rating_value(player[0]) for player in two),
             }
             reports = versus_reports[pair]
             reports.append(report)
@@ -305,7 +342,7 @@ def rank_database(
 
     # Seed the state with the complete history first.
     for game in rated_games:
-        apply_elo_update(game["one"], game["two"], game["scores"], game, last_games is None)
+        apply_rating_update(game["one"], game["two"], game["scores"], game, last_games is None)
 
     # Optional recent-form pass: replay the most recent eligible games from
     # the all-history seed. The slice retains oldest-to-newest order.
@@ -315,7 +352,7 @@ def rank_database(
         versus_reports = {pair: [] for pair, _, _ in versus_pairs}
         versus_outcomes = {pair: Counter() for pair, _, _ in versus_pairs}
         for game in rated_games[-replay_count:]:
-            apply_elo_update(game["one"], game["two"], game["scores"], game, True)
+            apply_rating_update(game["one"], game["two"], game["scores"], game, True)
             for key, _, _ in game["one"] + game["two"]:
                 recent_games_played[key] += 1
     stats["games_replayed"] = replay_count
@@ -339,9 +376,10 @@ def rank_database(
             )
 
     ranking = []
-    for key, rating in ratings.items():
+    for key in ratings:
         if key not in name_counts:
             continue
+        displayed_rating = rating_value(key)
         common_names = sorted(
             name_counts[key],
             key=lambda name: (-name_counts[key][name], name.casefold(), name),
@@ -355,11 +393,11 @@ def rank_database(
             "player_ids": ", ".join(player_id for player_id, _ in ids_and_pages),
             "example_stat_pages": "; ".join(url for _, url in ids_and_pages),
             "player_name": display_name,
-            "elo": rating,
+            "rating": displayed_rating,
             "games_played": games_played[key],
             "games_in_last_x": recent_games_played[key],
         })
-    ranking.sort(key=lambda player: (-player["elo"], player["player_name"].casefold()))
+    ranking.sort(key=lambda player: (-player["rating"], player["player_name"].casefold()))
     ranking = [
         player for player in ranking
         if player["games_played"] >= MIN_GAMES_FOR_DISPLAY
@@ -368,9 +406,9 @@ def rank_database(
     previous_rating: float | None = None
     previous_rank = 0
     for index, player in enumerate(ranking, start=1):
-        if previous_rating is None or abs(player["elo"] - previous_rating) > 1e-9:
+        if previous_rating is None or abs(player["rating"] - previous_rating) > 1e-9:
             previous_rank = index
-            previous_rating = player["elo"]
+            previous_rating = player["rating"]
         player["rank"] = previous_rank
 
     return ranking, stats, versus_reports, versus_labels, versus_outcomes
@@ -432,11 +470,11 @@ def print_versus_reports(
                 players = report[f"team{team_number}_players"]
                 before = report[f"team{team_number}_before"]
                 after = report[f"team{team_number}_after"]
-                total_before = report[f"team{team_number}_elo_total_before"]
-                total_after = report[f"team{team_number}_elo_total_after"]
+                total_before = report[f"team{team_number}_rating_total_before"]
+                total_after = report[f"team{team_number}_rating_total_after"]
                 print(
                     f"  [{results[team_number - 1]}] Team {team_number} "
-                    f"(Elo total {total_before:.1f} "
+                    f"(rating total {total_before:.1f} "
                     f"-> {total_after:.1f}):"
                 )
                 for identity, name, player_id in players:
@@ -470,9 +508,15 @@ def main() -> int:
         type=int,
         metavar="X",
         help=(
-            "after seeding Elo from all history, replay the most recent X eligible "
+            "after seeding ratings from all history, replay the most recent X eligible "
             "4v4 games in chronological order"
         ),
+    )
+    parser.add_argument(
+        "--rating-system",
+        choices=("elo", "trueskill"),
+        default="elo",
+        help="rating algorithm to use (default: elo)",
     )
     parser.add_argument(
         "--show-stat-pages",
@@ -489,6 +533,7 @@ def main() -> int:
             database_path,
             deduplicate_player_ids=args.deduplicate_player_ids == "true",
             last_games=args.last_games,
+            rating_system=args.rating_system,
         )
     except (sqlite3.Error, ValueError) as error:
         parser.error(f"Could not rank database {database_path}: {error}")
@@ -496,8 +541,12 @@ def main() -> int:
     print(
         f"Games: {stats['games_rated']} rated, "
         f"{stats['games_skipped']} skipped (not 4v4 after de-duplication), "
-        f"{stats['games_total']} total. Elo starts at {INITIAL_ELO:.0f}; K={K_FACTOR:.0f}."
+        f"{stats['games_total']} total."
     )
+    if args.rating_system == "elo":
+        print(f"Rating system: Elo; starts at {INITIAL_ELO:.0f}; K={K_FACTOR:.0f}.")
+    else:
+        print("Rating system: TrueSkill; ranking uses conservative skill (mu - 3*sigma).")
     print(
         "Player ID de-duplication: "
         f"{'enabled' if args.deduplicate_player_ids == 'true' else 'disabled'}."
@@ -516,13 +565,14 @@ def main() -> int:
         return 0
 
     games_header = "Games recent/all-time" if args.last_games is not None else "Games"
-    headers = ("Rank", "Elo", games_header, "Player names", "Player ID")
+    rating_header = "Elo" if args.rating_system == "elo" else "TrueSkill (mu-3*sigma)"
+    headers = ("Rank", rating_header, games_header, "Player names", "Player ID")
     if args.show_stat_pages:
         headers += ("Example stat page",)
     output_rows = [
         (
             str(player["rank"]),
-            f"{player['elo']:.1f}",
+            f"{player['rating']:.1f}",
             (
                 f"{player['games_in_last_x']}/{player['games_played']}"
                 if args.last_games is not None
