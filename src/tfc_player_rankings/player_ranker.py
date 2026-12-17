@@ -4,7 +4,8 @@ Only matches with exactly four distinct players on each team are rated. Each
 player starts at 1500 Elo. Team strength is the average of its four player
 ratings; a standard Elo expected score and K=32 update are applied after each
 match, with the same adjustment given to every player on a team. Matches are
-processed oldest first.
+processed oldest first. An optional recent-games pass replays the newest
+eligible matches after first seeding ratings from the complete history.
 """
 
 from __future__ import annotations
@@ -18,10 +19,12 @@ from typing import Any
 
 DEFAULT_DATABASE = "hampalyzer.sqlite3"
 INITIAL_ELO = 1500.0
-K_FACTOR = 32.0
+K_FACTOR = 40.0
 PLAYERS_PER_TEAM = 4
 MIN_GAMES_FOR_DISPLAY = 15
 PLAYER_NAMES_MAX_LENGTH = 40
+MIN_SHARED_NAME_APPEARANCES = 7
+DEDUPLICATION_NAME_BLACKLIST = {"lastpick", "player", "masz", "light", "janjan", "k", "c", "b", 'hello? proonz pls', "wifi gamer", 'hello? pig pls'}
 
 
 def _player_key(player_id: str | None, player_name: str) -> str:
@@ -39,8 +42,12 @@ def _normalize_player_id(player_id: str | None) -> str | None:
 def rank_database(
     database_path: str | Path,
     deduplicate_player_ids: bool = True,
+    last_games: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Read eligible games, apply Elo updates, and return sorted player rows."""
+    if last_games is not None and last_games < 1:
+        raise ValueError("last_games must be a positive integer")
+
     with sqlite3.connect(database_path) as connection:
         rows = connection.execute(
             """SELECT g.parsedlog, g.match_date, g.team1_score, g.team2_score,
@@ -81,7 +88,6 @@ def rank_database(
 
     # Select 4v4 matches and collect account usage/name history for alias detection.
     candidates: list[dict[str, Any]] = []
-    id_games: dict[str, int] = defaultdict(int)
     id_name_counts: dict[str, Counter[str]] = defaultdict(Counter)
     for game in games:
         teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
@@ -98,26 +104,45 @@ def rank_database(
         for team_number in (1, 2):
             for identity, name, _player_id in teams[team_number]:
                 if identity.startswith("id:"):
-                    id_games[identity] += 1
                     id_name_counts[identity][name] += 1
 
-    # Only merge accounts with at least ten 4v4 appearances and matching most
-    # common names. A deterministic display-name tie break is used.
-    ids_by_common_name: dict[str, list[str]] = defaultdict(list)
+    # Merge accounts when both have used the same normalized name at least
+    # three times. Union-find makes linked aliases transitive.
+    parent = {identity: identity for identity in id_name_counts}
+
+    def find(identity: str) -> str:
+        while parent[identity] != identity:
+            parent[identity] = parent[parent[identity]]
+            identity = parent[identity]
+        return identity
+
+    def union(first: str, second: str) -> None:
+        first_root = find(first)
+        second_root = find(second)
+        if first_root != second_root:
+            parent[max(first_root, second_root)] = min(first_root, second_root)
+
+    ids_by_shared_name: dict[str, list[str]] = defaultdict(list)
     if deduplicate_player_ids:
-        for identity, appearances in id_games.items():
-            if appearances < 10:
-                continue
-            common_name = min(
-                id_name_counts[identity],
-                key=lambda name: (-id_name_counts[identity][name], name.casefold(), name),
-            )
-            ids_by_common_name[" ".join(common_name.casefold().split())].append(identity)
+        for identity, counts in id_name_counts.items():
+            for name, appearances in counts.items():
+                if appearances >= MIN_SHARED_NAME_APPEARANCES:
+                    normalized_name = " ".join(name.casefold().split())
+                    if normalized_name in DEDUPLICATION_NAME_BLACKLIST:
+                        continue
+                    ids_by_shared_name[normalized_name].append(identity)
+        for identities in ids_by_shared_name.values():
+            first = identities[0]
+            for identity in identities[1:]:
+                union(first, identity)
 
     canonical_ids: dict[str, str] = {}
-    for common_name, identities in ids_by_common_name.items():
+    components: dict[str, list[str]] = defaultdict(list)
+    for identity in parent:
+        components[find(identity)].append(identity)
+    for identities in components.values():
         if len(identities) > 1:
-            canonical = f"merged:{common_name}"
+            canonical = f"merged:{min(identities)}"
             canonical_ids.update({identity: canonical for identity in identities})
 
     def canonicalize(identity: str) -> str:
@@ -126,7 +151,10 @@ def rank_database(
     ratings: dict[str, float] = defaultdict(lambda: INITIAL_ELO)
     name_counts: dict[str, Counter[str]] = defaultdict(Counter)
     games_played: dict[str, int] = defaultdict(int)
+    recent_games_played: dict[str, int] = defaultdict(int)
     stats = {"games_total": len(games), "games_rated": 0, "games_skipped": 0}
+    rated_games: list[tuple[list[tuple[str, str, str | None]],
+                            list[tuple[str, str, str | None]], tuple[int, int]]] = []
 
     for game in candidates:
         teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
@@ -152,22 +180,61 @@ def rank_database(
                 name_counts[key][name] += 1
                 games_played[key] += 1
 
+        rated_games.append((one, two, game["scores"]))
+        stats["games_rated"] += 1
+
+    def apply_elo_update(
+        one: list[tuple[str, str, str | None]],
+        two: list[tuple[str, str, str | None]],
+        scores: tuple[int, int],
+    ) -> None:
+        # Compare team averages so the rating remains on the same scale as an
+        # individual Elo rating, regardless of the fixed four-player roster.
         rating_one = sum(ratings[player[0]] for player in one) / PLAYERS_PER_TEAM
         rating_two = sum(ratings[player[0]] for player in two) / PLAYERS_PER_TEAM
+
+        # Elo converts the rating difference into Team 1's expected result:
+        #   1 / (1 + 10 ** ((Team 2 rating - Team 1 rating) / 400))
+        # Equal teams give 0.5. A 400-point advantage for Team 1 gives about
+        # 0.909 expected score (often read as 10-to-1 odds when draws are absent);
+        # a 400-point disadvantage gives about 0.091. The 400-point scale
+        # controls how quickly expected score changes with Elo.
         expected_one = 1.0 / (1.0 + 10.0 ** ((rating_two - rating_one) / 400.0))
-        score_one, score_two = game["scores"]
+
+        score_one, score_two = scores
+        # Results are win=1, loss=0, draw=0.5. The size of the score margin
+        # does not affect the result value in this implementation.
         actual_one = 1.0 if score_one > score_two else 0.0 if score_one < score_two else 0.5
+
+        # K controls the size of each update. Upsets cause a larger adjustment;
+        # an expected win causes a smaller one. Team 2 gets the equal/opposite
+        # change, and each teammate receives the same change so team-average
+        # Elo shifts by `adjustment` while teammates' rating gaps are preserved.
         adjustment = K_FACTOR * (actual_one - expected_one)
         for key, _, _ in one:
             ratings[key] += adjustment
         for key, _, _ in two:
             ratings[key] -= adjustment
-        stats["games_rated"] += 1
+
+    # Seed the state with the complete history first.
+    for one, two, scores in rated_games:
+        apply_elo_update(one, two, scores)
+
+    # Optional recent-form pass: replay the most recent eligible games from
+    # the all-history seed. The slice retains oldest-to-newest order.
+    replay_count = min(last_games, len(rated_games)) if last_games is not None else 0
+    if replay_count:
+        for one, two, scores in rated_games[-replay_count:]:
+            apply_elo_update(one, two, scores)
+            for key, _, _ in one + two:
+                recent_games_played[key] += 1
+    stats["games_replayed"] = replay_count
 
     stats["games_skipped"] += len(games) - len(candidates)
 
     # Resolve current account IDs/stat links across all games, not only rated 4v4s.
-    latest_id_and_page: dict[str, tuple[str, str]] = {}
+    ids_and_pages_by_player: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    seen_recent_ids: dict[str, set[str]] = defaultdict(set)
     for stored_player_id, game_url in recent_player_rows:
         player_id = _normalize_player_id(stored_player_id)
         if not game_url:
@@ -175,10 +242,10 @@ def rank_database(
         if not player_id:
             continue
         canonical = canonicalize(f"id:{player_id}")
-        if canonical not in latest_id_and_page:
-            latest_id_and_page[canonical] = (
-                player_id,
-                f"{game_url.rstrip('/')}/{player_id}.html",
+        if player_id not in seen_recent_ids[canonical]:
+            seen_recent_ids[canonical].add(player_id)
+            ids_and_pages_by_player[canonical].append(
+                (player_id, f"{game_url.rstrip('/')}/{player_id}.html")
             )
 
     ranking = []
@@ -192,14 +259,15 @@ def rank_database(
         display_name = common_names[0]
         if len(common_names) > 1:
             display_name += f" (aka {', '.join(common_names[1:])})"
-        latest = latest_id_and_page.get(key)
+        ids_and_pages = ids_and_pages_by_player.get(key, [])
         ranking.append({
             "rank": 0,
-            "player_id": latest[0] if latest else None,
-            "example_stat_page": latest[1] if latest else None,
+            "player_ids": ", ".join(player_id for player_id, _ in ids_and_pages),
+            "example_stat_pages": "; ".join(url for _, url in ids_and_pages),
             "player_name": display_name,
             "elo": rating,
             "games_played": games_played[key],
+            "games_in_last_x": recent_games_played[key],
         })
     ranking.sort(key=lambda player: (-player["elo"], player["player_name"].casefold()))
     ranking = [
@@ -231,7 +299,19 @@ def main() -> int:
         choices=("true", "false"),
         default="true",
         metavar="{true,false}",
-        help="merge qualified player IDs with the same common name (default: true)",
+        help=(
+            "merge IDs that share a name used at least seven times by each ID "
+            "(default: true)"
+        ),
+    )
+    parser.add_argument(
+        "--last-games",
+        type=int,
+        metavar="X",
+        help=(
+            "after seeding Elo from all history, replay the most recent X eligible "
+            "4v4 games in chronological order"
+        ),
     )
     args = parser.parse_args()
     database_path = Path(args.db)
@@ -242,9 +322,10 @@ def main() -> int:
         ranking, stats = rank_database(
             database_path,
             deduplicate_player_ids=args.deduplicate_player_ids == "true",
+            last_games=args.last_games,
         )
-    except sqlite3.Error as error:
-        parser.error(f"Could not read database {database_path}: {error}")
+    except (sqlite3.Error, ValueError) as error:
+        parser.error(f"Could not rank database {database_path}: {error}")
 
     print(
         f"Games: {stats['games_rated']} rated, "
@@ -255,6 +336,11 @@ def main() -> int:
         "Player ID de-duplication: "
         f"{'enabled' if args.deduplicate_player_ids == 'true' else 'disabled'}."
     )
+    if args.last_games is not None:
+        print(
+            f"Recent-form pass: replayed the most recent {stats['games_replayed']} "
+            "eligible 4v4 game(s) after the all-history seed."
+        )
     if not ranking:
         print(
             "No players meet the minimum of "
@@ -262,15 +348,20 @@ def main() -> int:
         )
         return 0
 
-    headers = ("Rank", "Elo", "Games", "Player ID", "Player names", "Example stat page")
+    games_header = "Games recent/all-time" if args.last_games is not None else "Games"
+    headers = ("Rank", "Elo", games_header, "Player ID", "Player names", "Example stat page")
     output_rows = [
         (
             str(player["rank"]),
             f"{player['elo']:.1f}",
-            str(player["games_played"]),
-            player["player_id"] or "(no ID)",
+            (
+                f"{player['games_in_last_x']}/{player['games_played']}"
+                if args.last_games is not None
+                else str(player["games_played"])
+            ),
+            player["player_ids"] or "(no ID)",
             _truncate_player_names(player["player_name"]),
-            player["example_stat_page"] or "(unavailable)",
+            player["example_stat_pages"] or "(unavailable)",
         )
         for player in ranking
     ]

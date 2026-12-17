@@ -66,12 +66,26 @@ To rank players using only 4v4 games, run:
 python -m tfc_player_rankings.player_ranker
 ```
 
-By default, the ranker merges IDs with the same common name when each ID has
-at least 10 rated 4v4 appearances. To disable that name-based ID merging:
+By default, the ranker merges IDs when both have used any same normalized name
+at least seven times in eligible 4v4 games. These matches are merged
+transitively through shared names. To disable name-based ID merging:
 
 ```sh
 python -m tfc_player_rankings.player_ranker --deduplicate false
 ```
+
+To emphasize recent results, seed Elo from the complete history and then
+re-apply the latest 50 eligible 4v4 matches from oldest to newest:
+
+```sh
+python -m tfc_player_rankings.player_ranker --last-games 50
+```
+
+`--last-games X` counts eligible 4v4 matches (after player-ID de-duplication).
+The second pass intentionally applies those results again on top of the
+all-history ratings; the displayed games-played counts are not doubled. In this
+mode, the Games column shows `recent/all-time` appearances (for example,
+`8/42`). The 15-game display threshold continues to use the all-time count.
 
 The tool reads `hampalyzer.sqlite3` without changing it. It processes games
 oldest first, starts every player at 1500 Elo, calculates each team's rating
@@ -81,12 +95,17 @@ rating adjustment. Games without exactly four distinct players on each side
 are skipped. The output includes each player's number of rated games and their
 most frequently used in-game name (alphabetical order breaks frequency ties),
 and a link to their most recent stored game stat page. Before rating, account
-IDs with at least 10 rated 4v4 appearances are merged when their most common
-in-game names match; the merged row shows the most recently used ID. The name
+IDs that share any normalized in-game name, used at least seven times by each
+ID, are merged transitively; the merged row lists every associated ID and its
+example stat page, newest first. The name
 column shows up to three most common names in `Primary (aka Alternate, ...)`
 format, truncated with `...` at 40 characters. Only players with at least 15
 rated 4v4 games appear in the final ranking. Use `--db path/to/games.sqlite3`
 to select another database.
+
+The name `lastpick` is excluded from account de-duplication because it is
+shared and does not reliably identify one player. It still appears normally
+in player names and statistics.
 
 To sanity check one live Inhouse game without creating a database file, run
 the opt-in integration test:
