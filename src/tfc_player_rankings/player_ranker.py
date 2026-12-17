@@ -20,6 +20,8 @@ DEFAULT_DATABASE = "hampalyzer.sqlite3"
 INITIAL_ELO = 1500.0
 K_FACTOR = 32.0
 PLAYERS_PER_TEAM = 4
+MIN_GAMES_FOR_DISPLAY = 15
+PLAYER_NAMES_MAX_LENGTH = 40
 
 
 def _player_key(player_id: str | None, player_name: str) -> str:
@@ -28,7 +30,16 @@ def _player_key(player_id: str | None, player_name: str) -> str:
     return f"name:{player_name.casefold()}"
 
 
-def rank_database(database_path: str | Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def _normalize_player_id(player_id: str | None) -> str | None:
+    if player_id and player_id.lower().endswith(".html"):
+        return player_id[:-5]
+    return player_id
+
+
+def rank_database(
+    database_path: str | Path,
+    deduplicate_player_ids: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Read eligible games, apply Elo updates, and return sorted player rows."""
     with sqlite3.connect(database_path) as connection:
         rows = connection.execute(
@@ -62,8 +73,9 @@ def rank_database(database_path: str | Path) -> tuple[list[dict[str, Any]], dict
                 "teams": {1: [], 2: []},
             }
         if team_number in (1, 2) and name:
-            identity = _player_key(player_id or None, name)
-            current_game["teams"][team_number].append((identity, name, player_id or None))
+            player_id = _normalize_player_id(player_id)
+            identity = _player_key(player_id, name)
+            current_game["teams"][team_number].append((identity, name, player_id))
     if current_game is not None:
         games.append(current_game)
 
@@ -92,14 +104,15 @@ def rank_database(database_path: str | Path) -> tuple[list[dict[str, Any]], dict
     # Only merge accounts with at least ten 4v4 appearances and matching most
     # common names. A deterministic display-name tie break is used.
     ids_by_common_name: dict[str, list[str]] = defaultdict(list)
-    for identity, appearances in id_games.items():
-        if appearances < 10:
-            continue
-        common_name = min(
-            id_name_counts[identity],
-            key=lambda name: (-id_name_counts[identity][name], name.casefold(), name),
-        )
-        ids_by_common_name[" ".join(common_name.casefold().split())].append(identity)
+    if deduplicate_player_ids:
+        for identity, appearances in id_games.items():
+            if appearances < 10:
+                continue
+            common_name = min(
+                id_name_counts[identity],
+                key=lambda name: (-id_name_counts[identity][name], name.casefold(), name),
+            )
+            ids_by_common_name[" ".join(common_name.casefold().split())].append(identity)
 
     canonical_ids: dict[str, str] = {}
     for common_name, identities in ids_by_common_name.items():
@@ -155,34 +168,44 @@ def rank_database(database_path: str | Path) -> tuple[list[dict[str, Any]], dict
 
     # Resolve current account IDs/stat links across all games, not only rated 4v4s.
     latest_id_and_page: dict[str, tuple[str, str]] = {}
-    for player_id, game_url in recent_player_rows:
+    for stored_player_id, game_url in recent_player_rows:
+        player_id = _normalize_player_id(stored_player_id)
         if not game_url:
+            continue
+        if not player_id:
             continue
         canonical = canonicalize(f"id:{player_id}")
         if canonical not in latest_id_and_page:
             latest_id_and_page[canonical] = (
                 player_id,
-                f"{game_url.rstrip('/')}/{player_id}",
+                f"{game_url.rstrip('/')}/{player_id}.html",
             )
 
     ranking = []
     for key, rating in ratings.items():
         if key not in name_counts:
             continue
-        common_name = min(
+        common_names = sorted(
             name_counts[key],
             key=lambda name: (-name_counts[key][name], name.casefold(), name),
-        )
+        )[:3]
+        display_name = common_names[0]
+        if len(common_names) > 1:
+            display_name += f" (aka {', '.join(common_names[1:])})"
         latest = latest_id_and_page.get(key)
         ranking.append({
             "rank": 0,
             "player_id": latest[0] if latest else None,
             "example_stat_page": latest[1] if latest else None,
-            "player_name": common_name,
+            "player_name": display_name,
             "elo": rating,
             "games_played": games_played[key],
         })
     ranking.sort(key=lambda player: (-player["elo"], player["player_name"].casefold()))
+    ranking = [
+        player for player in ranking
+        if player["games_played"] >= MIN_GAMES_FOR_DISPLAY
+    ]
 
     previous_rating: float | None = None
     previous_rank = 0
@@ -202,13 +225,24 @@ def main() -> int:
         default=DEFAULT_DATABASE,
         help=f"SQLite database path (default: {DEFAULT_DATABASE})",
     )
+    parser.add_argument(
+        "--deduplicate-player-ids",
+        "--deduplicate",
+        choices=("true", "false"),
+        default="true",
+        metavar="{true,false}",
+        help="merge qualified player IDs with the same common name (default: true)",
+    )
     args = parser.parse_args()
     database_path = Path(args.db)
     if not database_path.is_file():
         parser.error(f"Database not found: {database_path}")
 
     try:
-        ranking, stats = rank_database(database_path)
+        ranking, stats = rank_database(
+            database_path,
+            deduplicate_player_ids=args.deduplicate_player_ids == "true",
+        )
     except sqlite3.Error as error:
         parser.error(f"Could not read database {database_path}: {error}")
 
@@ -217,21 +251,53 @@ def main() -> int:
         f"{stats['games_skipped']} skipped (not 4v4 after de-duplication), "
         f"{stats['games_total']} total. Elo starts at {INITIAL_ELO:.0f}; K={K_FACTOR:.0f}."
     )
+    print(
+        "Player ID de-duplication: "
+        f"{'enabled' if args.deduplicate_player_ids == 'true' else 'disabled'}."
+    )
     if not ranking:
-        print("No players found in eligible 4v4 games.")
+        print(
+            "No players meet the minimum of "
+            f"{MIN_GAMES_FOR_DISPLAY} games in eligible 4v4 matches."
+        )
         return 0
 
-    print("\nRank  Elo     Games  Player ID       Player  Example stat page")
-    print("----  ------  -----  --------------  ------  -----------------")
-    for player in ranking:
-        player_id = player["player_id"] or "(no ID)"
+    headers = ("Rank", "Elo", "Games", "Player ID", "Player names", "Example stat page")
+    output_rows = [
+        (
+            str(player["rank"]),
+            f"{player['elo']:.1f}",
+            str(player["games_played"]),
+            player["player_id"] or "(no ID)",
+            _truncate_player_names(player["player_name"]),
+            player["example_stat_page"] or "(unavailable)",
+        )
+        for player in ranking
+    ]
+    widths = [
+        max(len(headers[index]), *(len(row[index]) for row in output_rows))
+        for index in range(len(headers))
+    ]
+    widths[4] = PLAYER_NAMES_MAX_LENGTH
+    print()
+    print(
+        f"{headers[0]:>{widths[0]}}  {headers[1]:>{widths[1]}}  "
+        f"{headers[2]:>{widths[2]}}  {headers[3]:<{widths[3]}}  "
+        f"{headers[4]:<{widths[4]}}  {headers[5]}"
+    )
+    print("  ".join("-" * width for width in widths))
+    for rank, elo, games, player_id, player_name, stat_page in output_rows:
         print(
-            f"{player['rank']:>4}  {player['elo']:>6.1f}  "
-            f"{player['games_played']:>5}  "
-            f"{player_id:<14}  {player['player_name']}  "
-            f"{player['example_stat_page'] or '(unavailable)'}"
+            f"{rank:>{widths[0]}}  {elo:>{widths[1]}}  {games:>{widths[2]}}  "
+            f"{player_id:<{widths[3]}}  {player_name:<{widths[4]}}  {stat_page}"
         )
     return 0
+
+
+def _truncate_player_names(value: str) -> str:
+    if len(value) <= PLAYER_NAMES_MAX_LENGTH:
+        return value
+    return value[:PLAYER_NAMES_MAX_LENGTH - 3].rstrip() + "..."
 
 
 if __name__ == "__main__":

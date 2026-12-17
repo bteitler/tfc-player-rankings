@@ -37,8 +37,8 @@ Team 1 in the database is Team A on Hampalyzer; Team 2 is Team B. Choose
 another database path with `--db path/to/games.sqlite3`.
 
 The database has `games` and `players` tables. Each player row includes the
-player name, team number, and linked ID (for example, `p3613037.html`). To list
-a game's scores and rosters with IDs:
+player name, team number, and linked ID (for example, `p3613037`). Stat page
+URLs append `.html` to this ID. To list a game's scores and rosters with IDs:
 
 ```sql
 SELECT g.parsedlog, g.team1_score, g.team2_score,
@@ -50,6 +50,43 @@ ORDER BY g.match_date, p.team_number, p.player_name;
 
 Run that query with SQLite's command line, or use Python's built-in `sqlite3`
 module to iterate over the rows offline.
+
+To migrate IDs in an existing database that still include `.html`, run:
+
+```sh
+python -m tfc_player_rankings.patch_database
+```
+
+It strips a trailing `.html` from `players.player_id` values and is safe to
+run more than once. Use `--db path/to/games.sqlite3` to choose another file.
+
+To rank players using only 4v4 games, run:
+
+```sh
+python -m tfc_player_rankings.player_ranker
+```
+
+By default, the ranker merges IDs with the same common name when each ID has
+at least 10 rated 4v4 appearances. To disable that name-based ID merging:
+
+```sh
+python -m tfc_player_rankings.player_ranker --deduplicate false
+```
+
+The tool reads `hampalyzer.sqlite3` without changing it. It processes games
+oldest first, starts every player at 1500 Elo, calculates each team's rating
+as the average of its four players, and applies a standard Elo expected-score
+update with K=32 after each result. All four players on a team receive the same
+rating adjustment. Games without exactly four distinct players on each side
+are skipped. The output includes each player's number of rated games and their
+most frequently used in-game name (alphabetical order breaks frequency ties),
+and a link to their most recent stored game stat page. Before rating, account
+IDs with at least 10 rated 4v4 appearances are merged when their most common
+in-game names match; the merged row shows the most recently used ID. The name
+column shows up to three most common names in `Primary (aka Alternate, ...)`
+format, truncated with `...` at 40 characters. Only players with at least 15
+rated 4v4 games appear in the final ranking. Use `--db path/to/games.sqlite3`
+to select another database.
 
 To sanity check one live Inhouse game without creating a database file, run
 the opt-in integration test:

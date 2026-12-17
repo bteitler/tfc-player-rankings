@@ -78,7 +78,7 @@ class HampalyzerLiveIntegrationTest(unittest.TestCase):
         self.assertTrue(any(team_number == 1 for team_number, _, _ in players))
         self.assertTrue(any(team_number == 2 for team_number, _, _ in players))
         self.assertTrue(all(
-            not player_id or (player_id.startswith("p") and player_id.endswith(".html"))
+            not player_id or (player_id.startswith("p") and not player_id.endswith(".html"))
             for _, _, player_id in players
         ))
 

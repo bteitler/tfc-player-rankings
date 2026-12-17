@@ -30,8 +30,8 @@ class HampalyzerFishNameIntegrationTest(unittest.TestCase):
         <div>Team B — <a href="p3613038.html">opponent</a></div>
         <h3>Offense</h3>"""
         _, _, players = parse_match_details(html, "synthetic-fish-check")
-        self.assertEqual(players, [(1, FISH_NAME, "p3613037.html"),
-                                   (2, "opponent", "p3613038.html")])
+        self.assertEqual(players, [(1, FISH_NAME, "p3613037"),
+                                   (2, "opponent", "p3613038")])
 
     def test_fish_name_does_not_break_roster_parsing(self) -> None:
         team1_score, team2_score, players = fetch_match_details(FISH_MATCH)
@@ -54,6 +54,7 @@ class HampalyzerFishNameIntegrationTest(unittest.TestCase):
         self.assertTrue(fish_players, f"Expected to find the fish player {FISH_NAME!r}")
         self.assertTrue(any(team == 1 for team, _, _ in players))
         self.assertTrue(any(team == 2 for team, _, _ in players))
+        self.assertTrue(all(not player_id.endswith(".html") for _, _, player_id in players))
 
 
 if __name__ == "__main__":

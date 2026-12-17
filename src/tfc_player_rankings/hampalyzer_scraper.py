@@ -97,6 +97,7 @@ class _VisibleText(HTMLParser):
                 href_path = urlsplit(self._anchor_href).path
                 player_id = href_path.rsplit("/", 1)[-1]
                 if re.fullmatch(r"p[^/]+\.html", player_id):
+                    player_id = player_id[:-5]
                     name = re.sub(r"\s+", " ", "".join(self._anchor_text)).strip()
                     if name:
                         self.player_ids_by_name[normalize_player_name(name)] = player_id
