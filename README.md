@@ -87,14 +87,26 @@ all-history ratings; the displayed games-played counts are not doubled. In this
 mode, the Games column shows `recent/all-time` appearances (for example,
 `8/42`). The 15-game display threshold continues to use the all-time count.
 
+Head-to-head reports are configured in `player_ranker.py` by adding Player ID
+pairs to `VERSUS_PLAYER_ID_PAIRS`, for example
+`[("p123", "p456"), ("p789", "p012")]`. Each report lists up to the 20 most
+recent eligible 4v4 matches where the IDs were on opposing teams, with full
+rosters, each player's pre-game and post-game Elo, each team's Elo total, and a
+link to the match page. They also show each player's win/draw/loss percentages
+across all opposing-team matches in the active pass. Titles show each player's
+common name and ID; teams are marked `[WIN]`, `[LOSE]`, or `[DRAW]`.
+When `--last-games` is used, reports come from the replay pass and show Elo
+immediately before and after that replayed match.
+
 The tool reads `hampalyzer.sqlite3` without changing it. It processes games
 oldest first, starts every player at 1500 Elo, calculates each team's rating
 as the average of its four players, and applies a standard Elo expected-score
-update with K=32 after each result. All four players on a team receive the same
+update with K=40 after each result. All four players on a team receive the same
 rating adjustment. Games without exactly four distinct players on each side
 are skipped. The output includes each player's number of rated games and their
 most frequently used in-game name (alphabetical order breaks frequency ties),
-and a link to their most recent stored game stat page. Before rating, account
+and lists all associated Player IDs. The main ranking table omits stat-page
+links by default; add `--show-stat-pages` to include them. Before rating, account
 IDs that share any normalized in-game name, used at least seven times by each
 ID, are merged transitively; the merged row lists every associated ID and its
 example stat page, newest first. The name

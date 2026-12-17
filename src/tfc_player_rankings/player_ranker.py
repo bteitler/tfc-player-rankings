@@ -15,9 +15,11 @@ import sqlite3
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 DEFAULT_DATABASE = "hampalyzer.sqlite3"
+HAMPALYZER_ROOT = "https://app.hampalyzer.com/"
 INITIAL_ELO = 1500.0
 K_FACTOR = 40.0
 PLAYERS_PER_TEAM = 4
@@ -25,6 +27,11 @@ MIN_GAMES_FOR_DISPLAY = 15
 PLAYER_NAMES_MAX_LENGTH = 40
 MIN_SHARED_NAME_APPEARANCES = 7
 DEDUPLICATION_NAME_BLACKLIST = {"lastpick", "player", "masz", "light", "janjan", "k", "c", "b", 'hello? proonz pls', "wifi gamer", 'hello? pig pls'}
+# Add pairs of normalized player IDs here to print head-to-head reports.
+
+PLAYER_DOUG_ID = "p5622"
+PLAYER_KIX_ID = "p11788346"
+VERSUS_PLAYER_ID_PAIRS: list[tuple[str, str]] = [(PLAYER_DOUG_ID, PLAYER_KIX_ID)]
 
 
 def _player_key(player_id: str | None, player_name: str) -> str:
@@ -43,7 +50,13 @@ def rank_database(
     database_path: str | Path,
     deduplicate_player_ids: bool = True,
     last_games: int | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, int],
+    dict[tuple[str, str], list[dict[str, Any]]],
+    dict[tuple[str, str], tuple[tuple[str, str], tuple[str, str]]],
+    dict[tuple[str, str], Counter[str]],
+]:
     """Read eligible games, apply Elo updates, and return sorted player rows."""
     if last_games is not None and last_games < 1:
         raise ValueError("last_games must be a positive integer")
@@ -107,7 +120,7 @@ def rank_database(
                     id_name_counts[identity][name] += 1
 
     # Merge accounts when both have used the same normalized name at least
-    # three times. Union-find makes linked aliases transitive.
+    # MIN_SHARED_NAME_APPEARANCES times. Union-find makes linked aliases transitive.
     parent = {identity: identity for identity in id_name_counts}
 
     def find(identity: str) -> str:
@@ -153,8 +166,7 @@ def rank_database(
     games_played: dict[str, int] = defaultdict(int)
     recent_games_played: dict[str, int] = defaultdict(int)
     stats = {"games_total": len(games), "games_rated": 0, "games_skipped": 0}
-    rated_games: list[tuple[list[tuple[str, str, str | None]],
-                            list[tuple[str, str, str | None]], tuple[int, int]]] = []
+    rated_games: list[dict[str, Any]] = []
 
     for game in candidates:
         teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
@@ -180,18 +192,50 @@ def rank_database(
                 name_counts[key][name] += 1
                 games_played[key] += 1
 
-        rated_games.append((one, two, game["scores"]))
+        rated_games.append({
+            "one": one,
+            "two": two,
+            "scores": game["scores"],
+            "parsedlog": game["parsedlog"],
+            "match_date": game["match_date"],
+        })
         stats["games_rated"] += 1
+
+    versus_pairs = [
+        (
+            (first_id, second_id),
+            canonicalize(f"id:{_normalize_player_id(first_id) or first_id}"),
+            canonicalize(f"id:{_normalize_player_id(second_id) or second_id}"),
+        )
+        for first_id, second_id in VERSUS_PLAYER_ID_PAIRS
+    ]
+    versus_reports: dict[tuple[str, str], list[dict[str, Any]]] = {
+        pair: [] for pair, _, _ in versus_pairs
+    }
+    versus_outcomes: dict[tuple[str, str], Counter[str]] = {
+        pair: Counter() for pair, _, _ in versus_pairs
+    }
+    versus_labels: dict[tuple[str, str], tuple[tuple[str, str], tuple[str, str]]] = {}
+    for pair, first_key, second_key in versus_pairs:
+        first_name = _most_common_name(name_counts.get(first_key, Counter())) or pair[0]
+        second_name = _most_common_name(name_counts.get(second_key, Counter())) or pair[1]
+        first_id = _normalize_player_id(pair[0]) or pair[0]
+        second_id = _normalize_player_id(pair[1]) or pair[1]
+        versus_labels[pair] = ((first_name, first_id), (second_name, second_id))
 
     def apply_elo_update(
         one: list[tuple[str, str, str | None]],
         two: list[tuple[str, str, str | None]],
         scores: tuple[int, int],
+        game: dict[str, Any],
+        collect_versus_report: bool,
     ) -> None:
         # Compare team averages so the rating remains on the same scale as an
         # individual Elo rating, regardless of the fixed four-player roster.
         rating_one = sum(ratings[player[0]] for player in one) / PLAYERS_PER_TEAM
         rating_two = sum(ratings[player[0]] for player in two) / PLAYERS_PER_TEAM
+        before_one = {player[0]: ratings[player[0]] for player in one}
+        before_two = {player[0]: ratings[player[0]] for player in two}
 
         # Elo converts the rating difference into Team 1's expected result:
         #   1 / (1 + 10 ** ((Team 2 rating - Team 1 rating) / 400))
@@ -216,17 +260,63 @@ def rank_database(
         for key, _, _ in two:
             ratings[key] -= adjustment
 
+        if not collect_versus_report:
+            return
+
+        team_one_keys = set(before_one)
+        team_two_keys = set(before_two)
+        for pair, first_key, second_key in versus_pairs:
+            if first_key in team_one_keys and second_key in team_two_keys:
+                first_player_team = 1
+            elif first_key in team_two_keys and second_key in team_one_keys:
+                first_player_team = 2
+            else:
+                continue
+
+            outcomes = versus_outcomes[pair]
+            outcomes["matches"] += 1
+            if score_one == score_two:
+                outcomes["draws"] += 1
+            elif (score_one > score_two) == (first_player_team == 1):
+                outcomes["first_wins"] += 1
+            else:
+                outcomes["first_losses"] += 1
+
+            report = {
+                "parsedlog": game["parsedlog"],
+                "url": f"{HAMPALYZER_ROOT}parsedlogs/{quote(game['parsedlog'], safe='-')}/",
+                "match_date": game["match_date"],
+                "scores": scores,
+                "team1_before": before_one,
+                "team2_before": before_two,
+                "team1_after": {player[0]: ratings[player[0]] for player in one},
+                "team2_after": {player[0]: ratings[player[0]] for player in two},
+                "team1_players": one,
+                "team2_players": two,
+                "team1_elo_total_before": sum(before_one.values()),
+                "team2_elo_total_before": sum(before_two.values()),
+                "team1_elo_total_after": sum(ratings[player[0]] for player in one),
+                "team2_elo_total_after": sum(ratings[player[0]] for player in two),
+            }
+            reports = versus_reports[pair]
+            reports.append(report)
+            if len(reports) > 20:
+                del reports[0]
+
     # Seed the state with the complete history first.
-    for one, two, scores in rated_games:
-        apply_elo_update(one, two, scores)
+    for game in rated_games:
+        apply_elo_update(game["one"], game["two"], game["scores"], game, last_games is None)
 
     # Optional recent-form pass: replay the most recent eligible games from
     # the all-history seed. The slice retains oldest-to-newest order.
     replay_count = min(last_games, len(rated_games)) if last_games is not None else 0
     if replay_count:
-        for one, two, scores in rated_games[-replay_count:]:
-            apply_elo_update(one, two, scores)
-            for key, _, _ in one + two:
+        # In recent mode, reports reflect the second pass, not the seed pass.
+        versus_reports = {pair: [] for pair, _, _ in versus_pairs}
+        versus_outcomes = {pair: Counter() for pair, _, _ in versus_pairs}
+        for game in rated_games[-replay_count:]:
+            apply_elo_update(game["one"], game["two"], game["scores"], game, True)
+            for key, _, _ in game["one"] + game["two"]:
                 recent_games_played[key] += 1
     stats["games_replayed"] = replay_count
 
@@ -283,7 +373,78 @@ def rank_database(
             previous_rating = player["elo"]
         player["rank"] = previous_rank
 
-    return ranking, stats
+    return ranking, stats, versus_reports, versus_labels, versus_outcomes
+
+
+def print_versus_reports(
+    reports_by_pair: dict[tuple[str, str], list[dict[str, Any]]],
+    labels_by_pair: dict[tuple[str, str], tuple[tuple[str, str], tuple[str, str]]],
+    outcomes_by_pair: dict[tuple[str, str], Counter[str]],
+) -> None:
+    """Print configured head-to-head matches, newest first."""
+    for (first_id, second_id), reports in reports_by_pair.items():
+        (first_name, first_display_id), (second_name, second_display_id) = (
+            labels_by_pair[(first_id, second_id)]
+        )
+        print(
+            f"\n=== Versus: {first_name} [{first_display_id}] vs "
+            f"{second_name} [{second_display_id}] ==="
+        )
+        if not reports:
+            print("No eligible opposing-team matches found.")
+            continue
+
+        outcomes = outcomes_by_pair[(first_id, second_id)]
+        match_count = outcomes["matches"]
+        if match_count:
+            first_wins = outcomes["first_wins"]
+            draws = outcomes["draws"]
+            first_losses = outcomes["first_losses"]
+            print(
+                f"Record across {match_count} eligible head-to-head match(es):"
+            )
+            print(
+                f"  {first_name} [{first_display_id}]: "
+                f"W {first_wins} ({first_wins / match_count:.1%}), "
+                f"D {draws} ({draws / match_count:.1%}), "
+                f"L {first_losses} ({first_losses / match_count:.1%})"
+            )
+            print(
+                f"  {second_name} [{second_display_id}]: "
+                f"W {first_losses} ({first_losses / match_count:.1%}), "
+                f"D {draws} ({draws / match_count:.1%}), "
+                f"L {first_wins} ({first_wins / match_count:.1%})"
+            )
+
+        for report in reversed(reports[-20:]):
+            score_one, score_two = report["scores"]
+            print(
+                f"\n{report['match_date'] or 'Date unknown'} | {report['parsedlog']} | "
+                f"Final score: {score_one}-{score_two} | {report['url']}"
+            )
+            if score_one > score_two:
+                results = ("WIN", "LOSE")
+            elif score_one < score_two:
+                results = ("LOSE", "WIN")
+            else:
+                results = ("DRAW", "DRAW")
+            for team_number in (1, 2):
+                players = report[f"team{team_number}_players"]
+                before = report[f"team{team_number}_before"]
+                after = report[f"team{team_number}_after"]
+                total_before = report[f"team{team_number}_elo_total_before"]
+                total_after = report[f"team{team_number}_elo_total_after"]
+                print(
+                    f"  [{results[team_number - 1]}] Team {team_number} "
+                    f"(Elo total {total_before:.1f} "
+                    f"-> {total_after:.1f}):"
+                )
+                for identity, name, player_id in players:
+                    shown_id = player_id or "no ID"
+                    print(
+                        f"    {name} [{shown_id}]: "
+                        f"{before[identity]:.1f} -> {after[identity]:.1f}"
+                    )
 
 
 def main() -> int:
@@ -313,13 +474,18 @@ def main() -> int:
             "4v4 games in chronological order"
         ),
     )
+    parser.add_argument(
+        "--show-stat-pages",
+        action="store_true",
+        help="include the stat-page links column in the main rankings table",
+    )
     args = parser.parse_args()
     database_path = Path(args.db)
     if not database_path.is_file():
         parser.error(f"Database not found: {database_path}")
 
     try:
-        ranking, stats = rank_database(
+        ranking, stats, versus_reports, versus_labels, versus_outcomes = rank_database(
             database_path,
             deduplicate_player_ids=args.deduplicate_player_ids == "true",
             last_games=args.last_games,
@@ -346,10 +512,13 @@ def main() -> int:
             "No players meet the minimum of "
             f"{MIN_GAMES_FOR_DISPLAY} games in eligible 4v4 matches."
         )
+        print_versus_reports(versus_reports, versus_labels, versus_outcomes)
         return 0
 
     games_header = "Games recent/all-time" if args.last_games is not None else "Games"
-    headers = ("Rank", "Elo", games_header, "Player ID", "Player names", "Example stat page")
+    headers = ("Rank", "Elo", games_header, "Player names", "Player ID")
+    if args.show_stat_pages:
+        headers += ("Example stat page",)
     output_rows = [
         (
             str(player["rank"]),
@@ -359,30 +528,43 @@ def main() -> int:
                 if args.last_games is not None
                 else str(player["games_played"])
             ),
-            player["player_ids"] or "(no ID)",
             _truncate_player_names(player["player_name"]),
-            player["example_stat_pages"] or "(unavailable)",
-        )
+            player["player_ids"] or "(no ID)",
+        ) + ((player["example_stat_pages"] or "(unavailable)",)
+             if args.show_stat_pages else ())
         for player in ranking
     ]
     widths = [
         max(len(headers[index]), *(len(row[index]) for row in output_rows))
         for index in range(len(headers))
     ]
-    widths[4] = PLAYER_NAMES_MAX_LENGTH
+    widths[3] = PLAYER_NAMES_MAX_LENGTH
     print()
-    print(
+    header_line = (
         f"{headers[0]:>{widths[0]}}  {headers[1]:>{widths[1]}}  "
         f"{headers[2]:>{widths[2]}}  {headers[3]:<{widths[3]}}  "
-        f"{headers[4]:<{widths[4]}}  {headers[5]}"
+        f"{headers[4]:<{widths[4]}}"
     )
+    if args.show_stat_pages:
+        header_line += f"  {headers[5]}"
+    print(header_line)
     print("  ".join("-" * width for width in widths))
-    for rank, elo, games, player_id, player_name, stat_page in output_rows:
-        print(
-            f"{rank:>{widths[0]}}  {elo:>{widths[1]}}  {games:>{widths[2]}}  "
-            f"{player_id:<{widths[3]}}  {player_name:<{widths[4]}}  {stat_page}"
+    for row in output_rows:
+        line = (
+            f"{row[0]:>{widths[0]}}  {row[1]:>{widths[1]}}  {row[2]:>{widths[2]}}  "
+            f"{row[3]:<{widths[3]}}  {row[4]:<{widths[4]}}"
         )
+        if args.show_stat_pages:
+            line += f"  {row[5]}"
+        print(line)
+    print_versus_reports(versus_reports, versus_labels, versus_outcomes)
     return 0
+
+
+def _most_common_name(counts: Counter[str]) -> str | None:
+    if not counts:
+        return None
+    return min(counts, key=lambda name: (-counts[name], name.casefold(), name))
 
 
 def _truncate_player_names(value: str) -> str:
