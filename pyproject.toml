@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tfc-player-rankings"
+version = "0.1.0"
+description = "Workspace for analyzing in-house player rankings"
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["src"]
