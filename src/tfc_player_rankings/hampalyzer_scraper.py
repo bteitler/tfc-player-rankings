@@ -44,8 +44,8 @@ def fetch_page(page_number: int) -> list[dict[str, Any]]:
     return payload
 
 
-def inhouse_games() -> Iterator[dict[str, Any]]:
-    """Yield all metadata rows whose Server column is exactly Inhouse."""
+def inhouse_game_pages() -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """Yield each page number and its metadata rows whose Server is Inhouse."""
     page_number = 1
     while True:
         rows = fetch_page(page_number)
@@ -55,10 +55,16 @@ def inhouse_games() -> Iterator[dict[str, Any]]:
             file=sys.stderr,
             flush=True,
         )
-        yield from matches
+        yield page_number, matches
         if len(rows) < PAGE_SIZE:
             return
         page_number += 1
+
+
+def inhouse_games() -> Iterator[dict[str, Any]]:
+    """Yield all metadata rows whose Server column is exactly Inhouse."""
+    for _, matches in inhouse_game_pages():
+        yield from matches
 
 
 class _VisibleText(HTMLParser):
@@ -285,6 +291,14 @@ def main() -> int:
         default=DEFAULT_DATABASE,
         help=f"SQLite database path (default: {DEFAULT_DATABASE})",
     )
+    arg_parser.add_argument(
+        "--stop-after-existing-pages",
+        action="store_true",
+        help=(
+            "stop after 3 consecutive pages each contain Inhouse games and every "
+            "such game is already in the database"
+        ),
+    )
     args = arg_parser.parse_args()
 
     processed = 0
@@ -292,6 +306,7 @@ def main() -> int:
     attempted = 0
     skipped = 0
     total_seen = 0
+    consecutive_existing_pages = 0
     crawl_error: Exception | None = None
     try:
         with sqlite3.connect(args.db) as connection:
@@ -299,45 +314,63 @@ def main() -> int:
             saved_parsedlogs = {
                 row[0] for row in connection.execute("SELECT parsedlog FROM games")
             }
-            for metadata in inhouse_games():
-                total_seen += 1
-                parsedlog = metadata.get("parsedlog")
-                if isinstance(parsedlog, str) and parsedlog in saved_parsedlogs:
-                    skipped += 1
-                    print(
-                        f"Already in database; skipping parsed log {parsedlog}.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    continue
+            for page_number, page_games in inhouse_game_pages():
+                total_seen += len(page_games)
+                all_existing = bool(page_games) and all(
+                    isinstance(row.get("parsedlog"), str)
+                    and row["parsedlog"] in saved_parsedlogs
+                    for row in page_games
+                )
+                if all_existing:
+                    consecutive_existing_pages += 1
+                else:
+                    consecutive_existing_pages = 0
 
-                attempted += 1
-                try:
-                    if not isinstance(parsedlog, str) or not parsedlog:
-                        raise ValueError("Logs API row is missing parsedlog")
-                    url = urljoin(SITE_ROOT, f"parsedlogs/{parsedlog}/")
-                    print(f"Fetching match details: {url}", file=sys.stderr, flush=True)
-                    score1, score2, players = fetch_match_details(parsedlog)
-                    save_game(connection, metadata, score1, score2, players)
-                    saved_parsedlogs.add(parsedlog)
-                    processed += 1
-                    # Keep the original link output for verification; transaction above has committed.
-                    print(url, flush=True)
+                for metadata in page_games:
+                    parsedlog = metadata.get("parsedlog")
+                    if isinstance(parsedlog, str) and parsedlog in saved_parsedlogs:
+                        skipped += 1
+                        print(
+                            f"Already in database; skipping parsed log {parsedlog}.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+
+                    attempted += 1
+                    try:
+                        if not isinstance(parsedlog, str) or not parsedlog:
+                            raise ValueError("Logs API row is missing parsedlog")
+                        url = urljoin(SITE_ROOT, f"parsedlogs/{parsedlog}/")
+                        print(f"Fetching match details: {url}", file=sys.stderr, flush=True)
+                        score1, score2, players = fetch_match_details(parsedlog)
+                        save_game(connection, metadata, score1, score2, players)
+                        saved_parsedlogs.add(parsedlog)
+                        processed += 1
+                        print(url, flush=True)
+                        print(
+                            f"Saved {parsedlog}: Team 1 {score1}, Team 2 {score2}; "
+                            f"{sum(team == 1 for team, _, _ in players)} vs "
+                            f"{sum(team == 2 for team, _, _ in players)} players; "
+                            f"{sum(not player_id for _, _, player_id in players)} missing player IDs.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except Exception as error:
+                        failed += 1
+                        print(
+                            f"Skipping Inhouse log {parsedlog or '<missing parsedlog>'}: {error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                if args.stop_after_existing_pages and consecutive_existing_pages >= 3:
                     print(
-                        f"Saved {parsedlog}: Team 1 {score1}, Team 2 {score2}; "
-                        f"{sum(team == 1 for team, _, _ in players)} vs "
-                        f"{sum(team == 2 for team, _, _ in players)} players; "
-                        f"{sum(not player_id for _, _, player_id in players)} missing player IDs.",
+                        f"Stopping after 3 consecutive pages with only already stored Inhouse games (through page {page_number}).",
                         file=sys.stderr,
                         flush=True,
                     )
-                except Exception as error:
-                    failed += 1
-                    print(
-                        f"Skipping Inhouse log {parsedlog or '<missing parsedlog>'}: {error}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    break
     except (HTTPError, URLError, TimeoutError, ValueError, json.JSONDecodeError, sqlite3.Error) as error:
         crawl_error = error
 

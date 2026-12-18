@@ -26,6 +26,7 @@ PLAYERS_PER_TEAM = 4
 MIN_GAMES_FOR_DISPLAY = 15
 PLAYER_NAMES_MAX_LENGTH = 40
 MIN_SHARED_NAME_APPEARANCES = 7
+DEDUPLICATION_ID_BLACKLIST = {"p6160555", "p12381931", "p31979521", "p1064801"}
 DEDUPLICATION_NAME_BLACKLIST = {"lastpick", "player", "masz", "light", "janjan", "k", "c", "b", 'hello? proonz pls', "wifi gamer", 'hello? pig pls'}
 # Add pairs of normalized player IDs here to print head-to-head reports.
 
@@ -149,7 +150,13 @@ def rank_database(
 
     ids_by_shared_name: dict[str, list[str]] = defaultdict(list)
     if deduplicate_player_ids:
+        blocked_player_ids = {player_id.casefold() for player_id in DEDUPLICATION_ID_BLACKLIST}
         for identity, counts in id_name_counts.items():
+            player_id = identity.removeprefix("id:").casefold()
+            if player_id in blocked_player_ids:
+                # Keep these accounts as independent ranking identities, even
+                # when they share a frequently used name with another account.
+                continue
             for name, appearances in counts.items():
                 if appearances >= MIN_SHARED_NAME_APPEARANCES:
                     normalized_name = " ".join(name.casefold().split())
