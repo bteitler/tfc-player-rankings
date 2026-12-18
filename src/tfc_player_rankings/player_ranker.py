@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 from collections import Counter, defaultdict
+from statistics import NormalDist
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -58,6 +59,7 @@ def rank_database(
     dict[tuple[str, str], list[dict[str, Any]]],
     dict[tuple[str, str], tuple[tuple[str, str], tuple[str, str]]],
     dict[tuple[str, str], Counter[str]],
+    list[dict[str, Any]],
 ]:
     """Read eligible games, apply the selected rating updates, and sort players."""
     if last_games is not None and last_games < 1:
@@ -76,7 +78,7 @@ def rank_database(
 
     with sqlite3.connect(database_path) as connection:
         rows = connection.execute(
-            """SELECT g.parsedlog, g.match_date, g.team1_score, g.team2_score,
+            """SELECT g.parsedlog, g.match_date, g.team1_score, g.team2_score, g.server,
                       p.team_number, p.player_name, p.player_id
                FROM games AS g
                LEFT JOIN players AS p ON p.parsedlog = g.parsedlog
@@ -95,7 +97,7 @@ def rank_database(
     # Group the row-oriented database result into games.
     games: list[dict[str, Any]] = []
     current_game: dict[str, Any] | None = None
-    for parsedlog, match_date, score_one, score_two, team_number, name, player_id in rows:
+    for parsedlog, match_date, score_one, score_two, server, team_number, name, player_id in rows:
         if current_game is None or parsedlog != current_game["parsedlog"]:
             if current_game is not None:
                 games.append(current_game)
@@ -103,6 +105,7 @@ def rank_database(
                 "parsedlog": parsedlog,
                 "match_date": match_date,
                 "scores": (score_one, score_two),
+                "server": server,
                 "teams": {1: [], 2: []},
             }
         if team_number in (1, 2) and name:
@@ -198,6 +201,7 @@ def rank_database(
     recent_games_played: dict[str, int] = defaultdict(int)
     stats = {"games_total": len(games), "games_rated": 0, "games_skipped": 0}
     rated_games: list[dict[str, Any]] = []
+    inhouse_reports: list[dict[str, Any]] = []
 
     for game in candidates:
         teams: dict[int, list[tuple[str, str, str | None]]] = {1: [], 2: []}
@@ -229,6 +233,7 @@ def rank_database(
             "scores": game["scores"],
             "parsedlog": game["parsedlog"],
             "match_date": game["match_date"],
+            "server": game["server"],
         })
         stats["games_rated"] += 1
 
@@ -264,6 +269,22 @@ def rank_database(
         score_one, score_two = scores
         before_one = {player[0]: rating_value(player[0]) for player in one}
         before_two = {player[0]: rating_value(player[0]) for player in two}
+
+        if rating_system == "elo":
+            probability_one = 1.0 / (
+                1.0 + 10.0 ** (
+                    (sum(ratings[player[0]] for player in two) / PLAYERS_PER_TEAM
+                     - sum(ratings[player[0]] for player in one) / PLAYERS_PER_TEAM) / 400.0
+                )
+            )
+        else:
+            assert rating_env is not None
+            mean_difference = sum(ratings[player[0]].mu for player in one) - sum(
+                ratings[player[0]].mu for player in two
+            )
+            variance = sum(ratings[player[0]].sigma ** 2 for player in one + two)
+            variance += 2 * PLAYERS_PER_TEAM * rating_env.beta ** 2
+            probability_one = NormalDist().cdf(mean_difference / variance ** 0.5)
 
         if rating_system == "elo":
             # Compare team averages so the rating remains on the same scale as
@@ -303,6 +324,28 @@ def rank_database(
                 ratings[player[0]] = new_rating
             for player, new_rating in zip(two, new_team_ratings[1]):
                 ratings[player[0]] = new_rating
+
+        if game.get("server") == "Inhouse" and not any(
+            report["parsedlog"] == game["parsedlog"] for report in inhouse_reports
+        ):
+            inhouse_reports.append({
+                "parsedlog": game["parsedlog"],
+                "url": f"{HAMPALYZER_ROOT}parsedlogs/{quote(game['parsedlog'], safe='-')}/",
+                "match_date": game["match_date"],
+                "scores": scores,
+                "team1_before": before_one,
+                "team2_before": before_two,
+                "team1_after": {player[0]: rating_value(player[0]) for player in one},
+                "team2_after": {player[0]: rating_value(player[0]) for player in two},
+                "team1_players": one,
+                "team2_players": two,
+                "team1_rating_total_before": sum(before_one.values()),
+                "team2_rating_total_before": sum(before_two.values()),
+                "team1_rating_total_after": sum(rating_value(player[0]) for player in one),
+                "team2_rating_total_after": sum(rating_value(player[0]) for player in two),
+                "team1_win_probability": probability_one,
+                "team2_win_probability": 1.0 - probability_one,
+            })
 
         if not collect_versus_report:
             return
@@ -418,7 +461,7 @@ def rank_database(
             previous_rating = player["rating"]
         player["rank"] = previous_rank
 
-    return ranking, stats, versus_reports, versus_labels, versus_outcomes
+    return ranking, stats, versus_reports, versus_labels, versus_outcomes, inhouse_reports[-3:]
 
 
 def print_versus_reports(
@@ -474,22 +517,47 @@ def print_versus_reports(
             else:
                 results = ("DRAW", "DRAW")
             for team_number in (1, 2):
-                players = report[f"team{team_number}_players"]
-                before = report[f"team{team_number}_before"]
-                after = report[f"team{team_number}_after"]
-                total_before = report[f"team{team_number}_rating_total_before"]
-                total_after = report[f"team{team_number}_rating_total_after"]
-                print(
-                    f"  [{results[team_number - 1]}] Team {team_number} "
-                    f"(rating total {total_before:.1f} "
-                    f"-> {total_after:.1f}):"
-                )
-                for identity, name, player_id in players:
-                    shown_id = player_id or "no ID"
-                    print(
-                        f"    {name} [{shown_id}]: "
-                        f"{before[identity]:.1f} -> {after[identity]:.1f}"
-                    )
+                _print_game_team(report, team_number, results[team_number - 1])
+
+
+def _print_game_team(report: dict[str, Any], team_number: int, result: str) -> None:
+    players = report[f"team{team_number}_players"]
+    before = report[f"team{team_number}_before"]
+    after = report[f"team{team_number}_after"]
+    total_before = report[f"team{team_number}_rating_total_before"]
+    total_after = report[f"team{team_number}_rating_total_after"]
+    probability = report.get(f"team{team_number}_win_probability")
+    probability_label = (
+        f", win probability {probability:.1%}" if probability is not None else ""
+    )
+    print(
+        f"  [{result}] Team {team_number} "
+        f"(rating total {total_before:.1f} -> {total_after:.1f}"
+        f"{probability_label}):"
+    )
+    for identity, name, player_id in players:
+        shown_id = player_id or "no ID"
+        print(f"    {name} [{shown_id}]: {before[identity]:.1f} -> {after[identity]:.1f}")
+
+
+def print_recent_inhouse_games(reports: list[dict[str, Any]]) -> None:
+    print("\n=== Last 3 Inhouse Games ===")
+    if not reports:
+        print("No eligible 4v4 Inhouse games found.")
+        return
+    for report in reversed(reports):
+        score_one, score_two = report["scores"]
+        print(
+            f"\n{report['match_date'] or 'Date unknown'} | {report['parsedlog']} | "
+            f"Final score: {score_one}-{score_two} | {report['url']}"
+        )
+        results = (
+            ("WIN", "LOSE") if score_one > score_two
+            else ("LOSE", "WIN") if score_one < score_two
+            else ("DRAW", "DRAW")
+        )
+        for team_number in (1, 2):
+            _print_game_team(report, team_number, results[team_number - 1])
 
 
 def main() -> int:
@@ -536,7 +604,7 @@ def main() -> int:
         parser.error(f"Database not found: {database_path}")
 
     try:
-        ranking, stats, versus_reports, versus_labels, versus_outcomes = rank_database(
+        ranking, stats, versus_reports, versus_labels, versus_outcomes, inhouse_reports = rank_database(
             database_path,
             deduplicate_player_ids=args.deduplicate_player_ids == "true",
             last_games=args.last_games,
@@ -569,6 +637,7 @@ def main() -> int:
             f"{MIN_GAMES_FOR_DISPLAY} games in eligible 4v4 matches."
         )
         print_versus_reports(versus_reports, versus_labels, versus_outcomes)
+        print_recent_inhouse_games(inhouse_reports)
         return 0
 
     games_header = "Games recent/all-time" if args.last_games is not None else "Games"
@@ -615,6 +684,7 @@ def main() -> int:
             line += f"  {row[5]}"
         print(line)
     print_versus_reports(versus_reports, versus_labels, versus_outcomes)
+    print_recent_inhouse_games(inhouse_reports)
     return 0
 
 
