@@ -541,23 +541,68 @@ def _print_game_team(report: dict[str, Any], team_number: int, result: str) -> N
 
 
 def print_recent_inhouse_games(reports: list[dict[str, Any]]) -> None:
-    print("\n=== Last 3 Inhouse Games ===")
+    print("\n## 🏆 Recent Inhouse Games")
     if not reports:
         print("No eligible 4v4 Inhouse games found.")
         return
-    for report in reversed(reports):
+    for report in reports:
         score_one, score_two = report["scores"]
+        if score_one > score_two:
+            results = ("🟩 WIN", "🟥 LOSS")
+        elif score_one < score_two:
+            results = ("🟥 LOSS", "🟩 WIN")
+        else:
+            results = ("🟨 DRAW", "🟨 DRAW")
         print(
-            f"\n{report['match_date'] or 'Date unknown'} | {report['parsedlog']} | "
-            f"Final score: {score_one}-{score_two} | {report['url']}"
+            f"\n### {report['match_date'] or 'Date unknown'}"
         )
-        results = (
-            ("WIN", "LOSE") if score_one > score_two
-            else ("LOSE", "WIN") if score_one < score_two
-            else ("DRAW", "DRAW")
+        team_one_won = score_one > score_two
+        team_two_won = score_two > score_one
+        if score_one == score_two:
+            team_one_color = team_two_color = "\x1b[1;33m"
+        else:
+            team_one_color = "\x1b[1;32m" if team_one_won else "\x1b[1;31m"
+            team_two_color = "\x1b[1;32m" if team_two_won else "\x1b[1;31m"
+        reset = "\x1b[0m"
+        print("```ansi")
+        print(
+            f"{team_one_color}{'TEAM 1':<20}{reset}"
+            f"{team_two_color}{'TEAM 2':>20}{reset}"
         )
+        score_one_label = f"{score_one} 🏁" if team_one_won else str(score_one)
+        score_two_label = f"{score_two} 🏁" if team_two_won else str(score_two)
+        print(
+            f"{team_one_color}{score_one_label:<20}{reset}"
+            f"{team_two_color}{score_two_label:>20}{reset}"
+        )
+        print("```")
+        print(report["url"])
         for team_number in (1, 2):
-            _print_game_team(report, team_number, results[team_number - 1])
+            players = report[f"team{team_number}_players"]
+            before = report[f"team{team_number}_before"]
+            after = report[f"team{team_number}_after"]
+            total_before = report[f"team{team_number}_rating_total_before"]
+            total_after = report[f"team{team_number}_rating_total_after"]
+            probability = report[f"team{team_number}_win_probability"]
+            print(
+                f"**{results[team_number - 1]} · Team {team_number}** — "
+                f"Win probability **{probability:.1%}** · "
+                f"Team rating {total_before:.0f} → {total_after:.0f}"
+            )
+            name_width = max(4, *(len(name) for _, name, _ in players))
+            change_header = "RATING CHANGE (BEFORE → AFTER; DELTA)"
+            print("```text")
+            print(f"{'PLAYER':<{name_width}}  {change_header:>{len(change_header)}}")
+            print(f"{'-' * name_width}  {'-' * len(change_header)}")
+            for identity, name, _player_id in players:
+                adjustment = after[identity] - before[identity]
+                change = (
+                    f"{before[identity]:.0f} → {after[identity]:.0f} "
+                    f"({adjustment:+.0f})"
+                )
+                print(f"{name:<{name_width}}  {change}")
+            print("```")
+        print("\n---")
 
 
 def main() -> int:

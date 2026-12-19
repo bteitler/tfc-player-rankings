@@ -292,11 +292,11 @@ def main() -> int:
         help=f"SQLite database path (default: {DEFAULT_DATABASE})",
     )
     arg_parser.add_argument(
-        "--stop-after-existing-pages",
+        "--full-scrape",
         action="store_true",
         help=(
-            "stop after 3 consecutive pages each contain Inhouse games and every "
-            "such game is already in the database"
+            "continue through all pages instead of stopping after 3 consecutive "
+            "pages whose Inhouse games are all already in the database"
         ),
     )
     args = arg_parser.parse_args()
@@ -364,7 +364,7 @@ def main() -> int:
                             flush=True,
                         )
 
-                if args.stop_after_existing_pages and consecutive_existing_pages >= 3:
+                if not args.full_scrape and consecutive_existing_pages >= 3:
                     print(
                         f"Stopping after 3 consecutive pages with only already stored Inhouse games (through page {page_number}).",
                         file=sys.stderr,
